@@ -500,7 +500,7 @@ class DepthWallpaperService : WallpaperService() {
             if (!::config.isInitialized) return
             val hasBgWake = config.wakeWallpaperMotion != "off"
             val hasFgWake = config.wakeSubjectMotion != "off" && (config.wakeSubjectMotion != "sync" || hasBgWake)
-            val hasCustomTextWake = config.customTextEnabled && config.customText.isNotBlank() && config.customTextAnimStyle != "off"
+            val hasCustomTextWake = config.textConfigs().any { it.customTextAnimStyle != "off" }
             if (config.wakeClockStyle == "off" && !hasBgWake && !hasFgWake && !hasCustomTextWake) return
             if (powerManager?.isPowerSaveMode == true) return
             val isLockedNow = keyguardManager?.isKeyguardLocked == true
@@ -988,10 +988,11 @@ class DepthWallpaperService : WallpaperService() {
                     rawSubjMode == "sync" -> config.wakeWallpaperDurationMs.coerceIn(500, 5000) / speedFactor
                     else -> config.wakeSubjectDurationMs.coerceIn(500, 5000) / speedFactor
                 }
-                val hasCustomTextWake = config.customTextEnabled && config.customText.isNotBlank() && config.customTextAnimStyle != "off"
-                val customTextDelayMs = if (hasCustomTextWake) config.customTextAnimDelayMs.coerceIn(0, 2000) / speedFactor else 0f
-                val customTextDurMs = if (hasCustomTextWake) config.customTextAnimDurationMs.coerceIn(500, 5000) / speedFactor else 0f
-                val customTextTotalMs = if (hasCustomTextWake) customTextDelayMs + customTextDurMs else 0f
+                val customTextTotalMs = config.textConfigs()
+                    .filter { it.customTextAnimStyle != "off" }
+                    .maxOfOrNull {
+                        (it.customTextAnimDelayMs.coerceIn(0, 2000) + it.customTextAnimDurationMs.coerceIn(500, 5000)) / speedFactor
+                    } ?: 0f
 
                 val maxWakeDurMs = maxOf(clockDurMs, bgWallDurMs, fgWallDurMs, customTextTotalMs)
                 if (isWakeAnimating && wakeElapsedMs >= maxWakeDurMs) isWakeAnimating = false
@@ -999,10 +1000,6 @@ class DepthWallpaperService : WallpaperService() {
                 val wakeT = if (effectiveWakeActive && clockDurMs > 0f) (wakeElapsedMs / clockDurMs).coerceIn(0f, 1f) else 1f
                 val bgWallT = if (effectiveWakeActive && bgWallDurMs > 0f) (wakeElapsedMs / bgWallDurMs).coerceIn(0f, 1f) else 1f
                 val fgWallT = if (effectiveWakeActive && fgWallDurMs > 0f) (wakeElapsedMs / fgWallDurMs).coerceIn(0f, 1f) else 1f
-                val customTextT = if (effectiveWakeActive && hasCustomTextWake && customTextDurMs > 0f) {
-                    ((wakeElapsedMs - customTextDelayMs) / customTextDurMs).coerceIn(0f, 1f)
-                } else 1f
-
                 // Quartic ease-out: quick start, long gentle settle
                 val invWake = 1f - wakeT
                 val easedWake = 1f - invWake * invWake * invWake * invWake
@@ -1296,16 +1293,79 @@ class DepthWallpaperService : WallpaperService() {
                         canvas.restore()
                         if (clockAlpha < 0.999f) canvas.restore()
                     }
-                    drawClockPassTransformed(if (splitDepth) ClockDrawPass.BACK_ONLY else ClockDrawPass.ALL)
-
-                    if (::config.isInitialized && config.stickers.any { it.layer == "behind_subject" }) {
-                        canvas.save()
-                        canvas.translate(shiftX * 0.85f, shiftY * 0.85f)
-                        ClockGlassRenderer.drawStickersLayer(
-                            canvas, canvasWidth, canvasHeight, config.stickers, "behind_subject", ::resolveStickerBitmap
-                        )
-                        canvas.restore()
+                    val clockInFront = ::config.isInitialized && config.clockLayer == "in_front"
+                    if (!clockInFront) {
+                        drawClockPassTransformed(if (splitDepth) ClockDrawPass.BACK_ONLY else ClockDrawPass.ALL)
                     }
+
+                    val drawStickers: (String, Float) -> Unit = { layer, depth ->
+                        if (::config.isInitialized && config.stickers.any { it.layer == layer }) {
+                            canvas.save()
+                            canvas.translate(shiftX * depth, shiftY * depth)
+                            ClockGlassRenderer.drawStickersLayer(
+                                canvas, canvasWidth, canvasHeight, config.stickers, layer, ::resolveStickerBitmap
+                            )
+                            canvas.restore()
+                        }
+                    }
+                    val drawDateIfOn: (String) -> Unit = { layer ->
+                        if (::config.isInitialized && config.showDate && config.dateLayer == layer) {
+                            if (clockAlpha < 0.999f) {
+                                canvas.saveLayerAlpha(
+                                    0f, 0f, canvasWidth.toFloat(), canvasHeight.toFloat(),
+                                    (clockAlpha * 255).toInt().coerceIn(0, 255)
+                                )
+                            }
+                            canvas.save()
+                            canvas.translate(clockShiftX, clockShiftY)
+                            drawDate(canvas, animPhase)
+                            canvas.restore()
+                            if (clockAlpha < 0.999f) canvas.restore()
+                        }
+                    }
+                    val drawTexts: (String) -> Unit = { layer ->
+                        if (::config.isInitialized) {
+                            val fadeAlpha = if (fadingOutLockClock) (1f - unlockProgress).coerceIn(0f, 1f) else 1f
+                            config.textConfigs().filter { it.customTextLayer == layer }.forEach { item ->
+                                val progress = if (effectiveWakeActive && item.customTextAnimStyle != "off") {
+                                    val delay = item.customTextAnimDelayMs.coerceIn(0, 2000) / speedFactor
+                                    val dur = item.customTextAnimDurationMs.coerceIn(500, 5000) / speedFactor
+                                    ((wakeElapsedMs - delay) / dur).coerceIn(0f, 1f)
+                                } else 1f
+                                val battery = if (item.customText.contains("{BATTERY}", ignoreCase = true)) {
+                                    ClockGlassRenderer.readBatteryPercent(this@DepthWallpaperService)
+                                } else null
+                                if (fadeAlpha < 0.999f) {
+                                    canvas.saveLayerAlpha(
+                                        0f, 0f, canvasWidth.toFloat(), canvasHeight.toFloat(),
+                                        (fadeAlpha * 255).toInt().coerceIn(0, 255)
+                                    )
+                                }
+                                canvas.save()
+                                canvas.translate(clockShiftX, clockShiftY)
+                                ClockGlassRenderer.drawCustomTextLayer(
+                                    canvas = canvas,
+                                    canvasWidth = canvasWidth,
+                                    canvasHeight = canvasHeight,
+                                    density = density,
+                                    rawText = item.customText,
+                                    config = item,
+                                    typeface = FontHelper.getTypeface(this@DepthWallpaperService, item.customTextFont),
+                                    backgroundBitmap = backgroundBitmap,
+                                    batteryPercent = battery,
+                                    animPhase = animPhase,
+                                    animProgress = progress
+                                )
+                                canvas.restore()
+                                if (fadeAlpha < 0.999f) canvas.restore()
+                            }
+                        }
+                    }
+
+                    drawStickers("behind_subject", 0.85f)
+                    drawDateIfOn("behind_subject")
+                    drawTexts("behind_subject")
+
                     // Layer 3: Subject PNG / Foreground Cutout
                     if (::config.isInitialized && config.depthEnabled) {
                         drawForeground(
@@ -1321,60 +1381,14 @@ class DepthWallpaperService : WallpaperService() {
                         )
                     }
 
-                    if (splitDepth) {
+                    if (clockInFront) {
+                        drawClockPassTransformed(ClockDrawPass.ALL)
+                    } else if (splitDepth) {
                         drawClockPassTransformed(ClockDrawPass.FRONT_ONLY)
                     }
-                    if (::config.isInitialized && config.stickers.any { it.layer == "in_front" }) {
-                        canvas.save()
-                        canvas.translate(shiftX * 1.2f, shiftY * 1.2f)
-                        ClockGlassRenderer.drawStickersLayer(
-                            canvas, canvasWidth, canvasHeight, config.stickers, "in_front", ::resolveStickerBitmap
-                        )
-                        canvas.restore()
-                    }
-                    if (::config.isInitialized && config.showDate) {
-                        if (clockAlpha < 0.999f) {
-                            canvas.saveLayerAlpha(
-                                0f, 0f, canvasWidth.toFloat(), canvasHeight.toFloat(),
-                                (clockAlpha * 255).toInt().coerceIn(0, 255)
-                            )
-                        }
-                        canvas.save()
-                        canvas.translate(clockShiftX, clockShiftY)
-                        drawDate(canvas, animPhase)
-                        canvas.restore()
-                        if (clockAlpha < 0.999f) canvas.restore()
-                    }
-                    if (::config.isInitialized && config.customTextEnabled && config.customText.isNotBlank()) {
-                        val batteryPct = if (config.customText.contains("{BATTERY}", ignoreCase = true)) {
-                            ClockGlassRenderer.readBatteryPercent(this@DepthWallpaperService)
-                        } else null
-                        val customTypeface = resolveCustomTextTypeface()
-                        val customFadeAlpha = if (fadingOutLockClock) (1f - unlockProgress).coerceIn(0f, 1f) else 1f
-                        if (customFadeAlpha < 0.999f) {
-                            canvas.saveLayerAlpha(
-                                0f, 0f, canvasWidth.toFloat(), canvasHeight.toFloat(),
-                                (customFadeAlpha * 255).toInt().coerceIn(0, 255)
-                            )
-                        }
-                        canvas.save()
-                        canvas.translate(clockShiftX, clockShiftY)
-                        ClockGlassRenderer.drawCustomTextLayer(
-                            canvas = canvas,
-                            canvasWidth = canvasWidth,
-                            canvasHeight = canvasHeight,
-                            density = density,
-                            rawText = config.customText,
-                            config = config,
-                            typeface = customTypeface,
-                            backgroundBitmap = backgroundBitmap,
-                            batteryPercent = batteryPct,
-                            animPhase = animPhase,
-                            animProgress = customTextT
-                        )
-                        canvas.restore()
-                        if (customFadeAlpha < 0.999f) canvas.restore()
-                    }
+                    drawStickers("in_front", 1.2f)
+                    drawDateIfOn("in_front")
+                    drawTexts("in_front")
                 } else if (::config.isInitialized && config.depthEnabled) {
                     // When clock is hidden on Home (e.g. Lock-only target without separate Home wallpaper),
                     // still draw the subject cutout so the inpainted background never leaves a blurry hole.
