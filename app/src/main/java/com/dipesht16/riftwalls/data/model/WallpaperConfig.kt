@@ -20,6 +20,22 @@ data class StickerItem(
     val layer: String = "behind_subject" // "behind_subject" | "in_front"
 )
 
+@Serializable
+data class TextItem(
+    val id: String,
+    val text: String = "New Text",
+    val x: Float = 0.50f,
+    val y: Float = 0.62f,
+    val size: Float = 0.05f,
+    val color: Int = -1,
+    val font: String = "Roboto",
+    val allCaps: Boolean = false,
+    val animStyle: String = "off",
+    val animDurationMs: Int = 1000,
+    val animDelayMs: Int = 0,
+    val layer: String = "in_front" // "behind_subject" | "in_front"
+)
+
 /**
  * Configuration for the depth wallpaper clock, effects, transforms, and date widget.
  * Also persisted to SharedPreferences ("wallpaper_config") for the Live Wallpaper Service.
@@ -168,12 +184,43 @@ data class WallpaperConfig(
     val customTextAnimDurationMs: Int = 1000,
     val customTextAnimDelayMs: Int = 0,
 
+    // Extra text layers and independent layer control
+    val textLayers: List<TextItem> = emptyList(),
+    val clockLayer: String = "behind_subject",
+    val dateLayer: String = "in_front",
+    val customTextLayer: String = "in_front",
+
     // Custom Stickers (user-imported PNG/WebP or cutout stickers cached on device)
     val stickers: List<StickerItem> = emptyList(),
 
     // Monotonic revision bumped on every saveToSharedPreferences so live wallpaper reloads atomically
     val wallpaperRevision: Long = 0L
 ) {
+    /**
+     * One renderable config per visible text: the original custom text first, then every
+     * extra text layer (list order = draw order). Lets all renderers share one code path.
+     */
+    fun textConfigs(): List<WallpaperConfig> {
+        val main = if (customTextEnabled && customText.isNotBlank()) listOf(this) else emptyList()
+        return main + textLayers.filter { it.text.isNotBlank() }.map {
+            copy(
+                customTextEnabled = true,
+                customText = it.text,
+                customTextHorizontalPos = it.x,
+                customTextVerticalPos = it.y,
+                customTextSize = it.size,
+                customTextColor = it.color,
+                customTextFont = it.font,
+                customTextAllCaps = it.allCaps,
+                customTextAnimStyle = it.animStyle,
+                customTextAnimDurationMs = it.animDurationMs,
+                customTextAnimDelayMs = it.animDelayMs,
+                customTextLayer = it.layer,
+                secondaryColor = null // each extra text keeps its own solid color
+            )
+        }
+    }
+
     fun saveToSharedPreferences(
         context: Context,
         backgroundImagePath: String? = backgroundPath,
@@ -368,6 +415,10 @@ data class WallpaperConfig(
             putInt("customTextAnimDurationMs", customTextAnimDurationMs)
             putInt("customTextAnimDelayMs", customTextAnimDelayMs)
             putString("stickersJson", stickerJson.encodeToString(stickers))
+            putString("textLayersJson", stickerJson.encodeToString(textLayers))
+            putString("clockLayer", clockLayer)
+            putString("dateLayer", dateLayer)
+            putString("customTextLayer", customTextLayer)
 
             commit()
         }
@@ -590,6 +641,15 @@ data class WallpaperConfig(
                 } catch (_: Exception) {
                     emptyList()
                 },
+                textLayers = try {
+                    val raw = prefs.getString("textLayersJson", null)
+                    if (!raw.isNullOrBlank()) stickerJson.decodeFromString<List<TextItem>>(raw) else emptyList()
+                } catch (_: Exception) {
+                    emptyList()
+                },
+                clockLayer = prefs.getString("clockLayer", "behind_subject") ?: "behind_subject",
+                dateLayer = prefs.getString("dateLayer", "in_front") ?: "in_front",
+                customTextLayer = prefs.getString("customTextLayer", "in_front") ?: "in_front",
                 wallpaperRevision = prefs.getLong("wallpaperRevision", 0L)
             )
             if (deCtx !== context && prefs !== dePrefs && isUserUnlocked(context)) {
