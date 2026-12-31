@@ -138,6 +138,8 @@ import com.dipesht16.riftwalls.ui.components.DualLockClockTipEffect
 import com.dipesht16.riftwalls.ui.components.WallpaperApplier
 import com.dipesht16.riftwalls.ui.components.WallpaperApplyTarget
 import com.dipesht16.riftwalls.ui.components.CustomTextTabContent
+import com.dipesht16.riftwalls.ui.components.TextLayersSection
+import com.dipesht16.riftwalls.ui.components.layerDrag
 import com.dipesht16.riftwalls.ui.components.DateTabContent
 import com.dipesht16.riftwalls.ui.components.DepthSliderPairRow
 import com.dipesht16.riftwalls.ui.components.DepthSliderRow
@@ -857,7 +859,7 @@ fun StudioScreen(
                                         if (event.changes.none { it.pressed }) break
                                     }
                                 }
-                            }
+                            }.layerDrag(context, { latestConfig }, { latestOnConfigChanged(it) })
                         } else Modifier
                     )
 
@@ -2678,6 +2680,21 @@ private fun DateAndStyleTabContent(
                 onConfigChanged = onConfigChanged,
                 onReplayCustomText = onReplayCustomText,
                 scrollable = false
+            )
+        }
+
+        StudioExpandableSection(
+            title = "Text Layers & Drag",
+            subtitle = "Multiple texts, and layer control for clock and date",
+            badgeText = "${config.textLayers.size}",
+            isActive = config.textLayers.isNotEmpty(),
+            initiallyExpanded = false
+        ) {
+            TextLayersSection(
+                config = config,
+                isEnabled = isEnabled,
+                onConfigChanged = onConfigChanged,
+                onReplay = onReplayCustomText
             )
         }
     }
