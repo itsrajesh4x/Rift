@@ -563,8 +563,7 @@ fun SettingsScreen(
                                     label = "Customized & Modified By",
                                     value = "💗 RAJESH KUSHWAHA 💗"
                                 )
-                        }
-
+                        
                         item(key = "reset") {
                             Spacer(modifier = Modifier.height(24.dp))
                             SettingsGroupCard {
