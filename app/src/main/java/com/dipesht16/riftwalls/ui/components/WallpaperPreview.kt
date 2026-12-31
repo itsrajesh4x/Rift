@@ -180,10 +180,12 @@ fun WallpaperPreview(
                 rawSubjMode == "sync" -> config.wakeWallpaperDurationMs.coerceIn(500, 5000)
                 else -> config.wakeSubjectDurationMs.coerceIn(500, 5000)
             }
-            val hasCustomTextWake = config.customTextEnabled && config.customText.isNotBlank() && config.customTextAnimStyle != "off"
-            val customTextDelayMs = if (hasCustomTextWake) config.customTextAnimDelayMs.coerceIn(0, 2000) else 0
-            val customTextDurMs = if (hasCustomTextWake) config.customTextAnimDurationMs.coerceIn(500, 5000) else 0
-            val customTextTotalMs = if (hasCustomTextWake) customTextDelayMs + customTextDurMs else 0
+            val textConfigs = config.textConfigs()
+            val customTextTotalMs = textConfigs
+                .filter { it.customTextAnimStyle != "off" }
+                .maxOfOrNull {
+                    it.customTextAnimDelayMs.coerceIn(0, 2000) + it.customTextAnimDurationMs.coerceIn(500, 5000)
+                } ?: 0
 
             val totalMs = maxOf(clockDurMs, bgWallDurMs, fgWallDurMs, customTextTotalMs, 1)
             val wakeAnim = remember { Animatable(1f) }
@@ -214,17 +216,17 @@ fun WallpaperPreview(
             val fgWallT = if (fgWallDurMs > 0) (wakeProgress * totalMs / fgWallDurMs).coerceIn(0f, 1f) else 1f
 
             val isCustomTextSoloPlaying = customTextReplayToken > 0 && customTextSoloAnim.value < 0.999f
-            val customTextAnimT = when {
-                !hasCustomTextWake || customTextDurMs <= 0 -> 1f
-                isCustomTextSoloPlaying -> {
-                    val elapsed = customTextSoloAnim.value * customTextTotalMs
-                    ((elapsed - customTextDelayMs) / customTextDurMs.toFloat()).coerceIn(0f, 1f)
+            val textProgress: (WallpaperConfig) -> Float = { item ->
+                val elapsed = when {
+                    item.customTextAnimStyle == "off" -> null
+                    isCustomTextSoloPlaying -> customTextSoloAnim.value * customTextTotalMs
+                    isWakePlaying -> wakeProgress * totalMs
+                    else -> null
                 }
-                isWakePlaying -> {
-                    val elapsed = wakeProgress * totalMs
-                    ((elapsed - customTextDelayMs) / customTextDurMs.toFloat()).coerceIn(0f, 1f)
+                if (elapsed == null) 1f else {
+                    ((elapsed - item.customTextAnimDelayMs.coerceIn(0, 2000)) /
+                        item.customTextAnimDurationMs.coerceIn(500, 5000).toFloat()).coerceIn(0f, 1f)
                 }
-                else -> 1f
             }
             val invWake = 1f - wakeT
             val easedWake = 1f - invWake * invWake * invWake * invWake
@@ -601,7 +603,7 @@ fun WallpaperPreview(
             }
 
             // Layer 2: Positioned & Transformed Clock (only when background is loaded)
-            if (data.originalImagePath != null) {
+            if (data.originalImagePath != null && config.clockLayer != "in_front") {
                 val typeface = remember(config.fontFamily) {
                     FontHelper.getTypeface(context, config.fontFamily)
                 }
@@ -700,110 +702,8 @@ fun WallpaperPreview(
                 }
             }
 
-            // Layer 3: Foreground transparent cutout subject
-            if (hasSubjectLayer && data.foregroundImagePath != null) {
-                val fgRequest = remember(data.foregroundImagePath, coilTargetWidthPx, coilTargetHeightPx) {
-                    ImageRequest.Builder(context)
-                        .data(File(data.foregroundImagePath))
-                        .size(coilTargetWidthPx, coilTargetHeightPx)
-                        .crossfade(false)
-                        .build()
-                }
-                Image(
-                    painter = rememberAsyncImagePainter(fgRequest),
-                    contentDescription = "Foreground subject",
-                    contentScale = ContentScale.Crop,
-                    colorFilter = toneColorFilter,
-                    modifier = fgTransformModifier
-                )
-            }
-
-            // Layer 3b: Forward clock part (Hours Forward / Minutes Forward) drawn over subject
-            if (data.originalImagePath != null && config.depthEnabled && config.depthMode != "Standard") {
-                val typeface = remember(config.fontFamily) {
-                    FontHelper.getTypeface(context, config.fontFamily)
-                }
-                val timeText = remember(config.clockFormat, config.is24HourFormat) {
-                    formatPreviewClock(config.clockFormat, config.is24HourFormat)
-                }
-                val densityPx = density.density
-                Canvas(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            translationX = pShiftX * 0.7f
-                            translationY = pShiftY * 0.7f + clockWakeTranslateY
-                            rotationZ = clockWakeRotateDeg
-                            scaleX = clockWakeScaleX
-                            scaleY = if (isStretchDown) 0.38f + 0.62f * easedWake else clockWakeScaleY
-                            alpha = clockWakeAlpha
-                            transformOrigin = TransformOrigin(
-                                config.horizontalPos.coerceIn(0f, 1f),
-                                if (isStretchDown && size.height > 0f) {
-                                    ClockGlassRenderer.clockTopY(
-                                        size.width.roundToInt(), size.height.roundToInt(),
-                                        config, typeface, timeText
-                                    ) / size.height
-                                } else config.verticalPos.coerceIn(0f, 1f)
-                            )
-                        }
-                ) {
-                    drawIntoCanvas { canvas ->
-                        val nc = canvas.nativeCanvas
-                        val saved = nc.save()
-                        if (isCurtainReveal) {
-                            val box = ClockGlassRenderer.clockBox(
-                                size.width.roundToInt(), size.height.roundToInt(),
-                                config, typeface, timeText
-                            )
-                            val pad = 18f * densityPx
-                            val fullH = (box.height() + pad * 2f).coerceAtLeast(1f)
-                            val clipTop = (box.bottom + pad) - fullH * easedWake
-                            nc.clipRect(0f, clipTop, size.width, size.height)
-                        }
-                        val drawDigits: () -> Unit = {
-                            ClockGlassRenderer.drawClockLayer(
-                                canvas = nc,
-                                canvasWidth = size.width.roundToInt(),
-                                canvasHeight = size.height.roundToInt(),
-                                density = densityPx,
-                                timeText = timeText,
-                                config = config,
-                                typeface = typeface,
-                                backgroundBitmap = bgForClock,
-                                pass = ClockDrawPass.FRONT_ONLY,
-                                animPhase = animPhase
-                            )
-                        }
-                        drawDigits()
-                        nc.restoreToCount(saved)
-                    }
-                }
-            }
-
-            // Layer 3c: Custom Stickers (in front of subject & clock)
-            if (config.stickers.any { it.layer == "in_front" }) {
-                Canvas(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            translationX = pShiftX * 1.2f
-                            translationY = pShiftY * 1.2f
-                        }
-                ) {
-                    drawIntoCanvas { canvas ->
-                        ClockGlassRenderer.drawStickersLayer(
-                            canvas = canvas.nativeCanvas,
-                            canvasWidth = size.width.roundToInt(),
-                            canvasHeight = size.height.roundToInt(),
-                            stickers = config.stickers,
-                            targetLayer = "in_front",
-                            resolveBitmap = { path -> stickerBitmapMap[path] }
-                        )
-                    }
-                }
-            }
-
+            // Date widget
+            val dateContent: @Composable () -> Unit = {
             // Layer 4: Date widget (HUD element on top)
             if (config.showDate) {
                 val dateText = remember(config.dateFormat, config.dateAllCaps, config.dateLocale) {
@@ -879,16 +779,74 @@ fun WallpaperPreview(
                     )
                 }
             }
+            }
 
-            // Layer 5: Custom Text / Second Widget Slot (own font + own 120Hz animation)
-            if (config.customTextEnabled && config.customText.isNotBlank()) {
-                val batteryPct = remember(config.customTextEnabled, config.customText) {
-                    if (config.customText.contains("{BATTERY}", ignoreCase = true)) {
+            // Custom text layers (each with own font, color, position and animation)
+            val textContent: @Composable (String) -> Unit = { layer ->
+                textConfigs.filter { it.customTextLayer == layer }.forEach { item ->
+                    val batteryPct = if (item.customText.contains("{BATTERY}", ignoreCase = true)) {
                         ClockGlassRenderer.readBatteryPercent(context)
                     } else null
+                    val itemTypeface = FontHelper.getTypeface(context, item.customTextFont)
+                    val densityPx = density.density
+                    val progress = textProgress(item)
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                translationX = pShiftX * 0.7f
+                                translationY = pShiftY * 0.7f
+                            }
+                    ) {
+                        drawIntoCanvas { canvas ->
+                            ClockGlassRenderer.drawCustomTextLayer(
+                                canvas = canvas.nativeCanvas,
+                                canvasWidth = size.width.roundToInt(),
+                                canvasHeight = size.height.roundToInt(),
+                                density = densityPx,
+                                rawText = item.customText,
+                                config = item,
+                                typeface = itemTypeface,
+                                backgroundBitmap = bgForClock,
+                                batteryPercent = batteryPct,
+                                animPhase = animPhase,
+                                animProgress = progress
+                            )
+                        }
+                    }
                 }
-                val customTypeface = remember(config.customTextFont) {
-                    FontHelper.getTypeface(context, config.customTextFont)
+            }
+
+            if (config.dateLayer == "behind_subject") dateContent()
+            textContent("behind_subject")
+
+            // Layer 3: Foreground transparent cutout subject
+            if (hasSubjectLayer && data.foregroundImagePath != null) {
+                val fgRequest = remember(data.foregroundImagePath, coilTargetWidthPx, coilTargetHeightPx) {
+                    ImageRequest.Builder(context)
+                        .data(File(data.foregroundImagePath))
+                        .size(coilTargetWidthPx, coilTargetHeightPx)
+                        .crossfade(false)
+                        .build()
+                }
+                Image(
+                    painter = rememberAsyncImagePainter(fgRequest),
+                    contentDescription = "Foreground subject",
+                    contentScale = ContentScale.Crop,
+                    colorFilter = toneColorFilter,
+                    modifier = fgTransformModifier
+                )
+            }
+
+            // Layer 3b: Forward clock part (Hours Forward / Minutes Forward) drawn over subject
+            if (data.originalImagePath != null &&
+                (config.clockLayer == "in_front" || (config.depthEnabled && config.depthMode != "Standard"))
+            ) {
+                val typeface = remember(config.fontFamily) {
+                    FontHelper.getTypeface(context, config.fontFamily)
+                }
+                val timeText = remember(config.clockFormat, config.is24HourFormat) {
+                    formatPreviewClock(config.clockFormat, config.is24HourFormat)
                 }
                 val densityPx = density.density
                 Canvas(
@@ -896,26 +854,80 @@ fun WallpaperPreview(
                         .fillMaxSize()
                         .graphicsLayer {
                             translationX = pShiftX * 0.7f
-                            translationY = pShiftY * 0.7f
+                            translationY = pShiftY * 0.7f + clockWakeTranslateY
+                            rotationZ = clockWakeRotateDeg
+                            scaleX = clockWakeScaleX
+                            scaleY = if (isStretchDown) 0.38f + 0.62f * easedWake else clockWakeScaleY
+                            alpha = clockWakeAlpha
+                            transformOrigin = TransformOrigin(
+                                config.horizontalPos.coerceIn(0f, 1f),
+                                if (isStretchDown && size.height > 0f) {
+                                    ClockGlassRenderer.clockTopY(
+                                        size.width.roundToInt(), size.height.roundToInt(),
+                                        config, typeface, timeText
+                                    ) / size.height
+                                } else config.verticalPos.coerceIn(0f, 1f)
+                            )
                         }
                 ) {
                     drawIntoCanvas { canvas ->
-                        ClockGlassRenderer.drawCustomTextLayer(
+                        val nc = canvas.nativeCanvas
+                        val saved = nc.save()
+                        if (isCurtainReveal) {
+                            val box = ClockGlassRenderer.clockBox(
+                                size.width.roundToInt(), size.height.roundToInt(),
+                                config, typeface, timeText
+                            )
+                            val pad = 18f * densityPx
+                            val fullH = (box.height() + pad * 2f).coerceAtLeast(1f)
+                            val clipTop = (box.bottom + pad) - fullH * easedWake
+                            nc.clipRect(0f, clipTop, size.width, size.height)
+                        }
+                        val drawDigits: () -> Unit = {
+                            ClockGlassRenderer.drawClockLayer(
+                                canvas = nc,
+                                canvasWidth = size.width.roundToInt(),
+                                canvasHeight = size.height.roundToInt(),
+                                density = densityPx,
+                                timeText = timeText,
+                                config = config,
+                                typeface = typeface,
+                                backgroundBitmap = bgForClock,
+                                pass = if (config.clockLayer == "in_front") ClockDrawPass.ALL else ClockDrawPass.FRONT_ONLY,
+                                animPhase = animPhase
+                            )
+                        }
+                        drawDigits()
+                        nc.restoreToCount(saved)
+                    }
+                }
+            }
+
+            // Layer 3c: Custom Stickers (in front of subject & clock)
+            if (config.stickers.any { it.layer == "in_front" }) {
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            translationX = pShiftX * 1.2f
+                            translationY = pShiftY * 1.2f
+                        }
+                ) {
+                    drawIntoCanvas { canvas ->
+                        ClockGlassRenderer.drawStickersLayer(
                             canvas = canvas.nativeCanvas,
                             canvasWidth = size.width.roundToInt(),
                             canvasHeight = size.height.roundToInt(),
-                            density = densityPx,
-                            rawText = config.customText,
-                            config = config,
-                            typeface = customTypeface,
-                            backgroundBitmap = bgForClock,
-                            batteryPercent = batteryPct,
-                            animPhase = animPhase,
-                            animProgress = customTextAnimT
+                            stickers = config.stickers,
+                            targetLayer = "in_front",
+                            resolveBitmap = { path -> stickerBitmapMap[path] }
                         )
                     }
                 }
             }
+
+            if (config.dateLayer != "behind_subject") dateContent()
+            textContent("in_front")
 
             // Optional 3x3 alignment grid overlay (from AppSettings.showGrid)
             if (showGrid && data.originalImagePath != null) {
@@ -1014,6 +1026,7 @@ fun renderProjectThumbnail(
         val density = context.resources.displayMetrics.density
         val thumbTime = formatPreviewClock(config.clockFormat, config.is24HourFormat)
         val thumbTypeface = FontHelper.getTypeface(context, config.fontFamily)
+        if (config.clockLayer != "in_front") {
         ClockGlassRenderer.drawClockLayer(
             canvas = canvas,
             canvasWidth = width,
@@ -1025,6 +1038,7 @@ fun renderProjectThumbnail(
             backgroundBitmap = bgForClock,
             pass = if (config.depthEnabled && config.depthMode != "Standard") ClockDrawPass.BACK_ONLY else ClockDrawPass.ALL
         )
+        }
         val thumbStickerCache = mutableMapOf<String, Bitmap>()
         fun resolveThumbSticker(path: String): Bitmap? {
             thumbStickerCache[path]?.let { return it }
@@ -1033,31 +1047,7 @@ fun renderProjectThumbnail(
         }
         ClockGlassRenderer.drawStickersLayer(canvas, width, resolvedHeight, config.stickers, "behind_subject", ::resolveThumbSticker)
 
-        val fgPath = data.foregroundImagePath
-        if (config.depthEnabled && fgPath != null && File(fgPath).exists()) {
-            val fg = BitmapFactory.decodeFile(fgPath)
-            if (fg != null) {
-                drawCenterCrop(canvas, fg, width, resolvedHeight, config.photoScale, config.photoOffsetX, config.photoOffsetY)
-                fg.recycle()
-            }
-        }
-        if (config.depthEnabled && config.depthMode != "Standard") {
-            ClockGlassRenderer.drawClockLayer(
-                canvas = canvas,
-                canvasWidth = width,
-                canvasHeight = resolvedHeight,
-                density = density,
-                timeText = thumbTime,
-                config = config,
-                typeface = thumbTypeface,
-                backgroundBitmap = bgForClock,
-                pass = ClockDrawPass.FRONT_ONLY
-            )
-        }
-
-        ClockGlassRenderer.drawStickersLayer(canvas, width, resolvedHeight, config.stickers, "in_front", ::resolveThumbSticker)
-        thumbStickerCache.values.forEach { if (!it.isRecycled) it.recycle() }
-
+        fun drawThumbDate() {
         if (config.showDate) {
             val dateText = formatPreviewDate(config.dateFormat, config.dateAllCaps, config.dateLocale)
             val thumbDateTypeface = FontHelper.getTypeface(context, config.dateFont)
@@ -1073,24 +1063,55 @@ fun renderProjectThumbnail(
                 dateTypeface = thumbDateTypeface
             )
         }
+        }
+        fun drawThumbTexts(layer: String) {
+            config.textConfigs().filter { it.customTextLayer == layer }.forEach { item ->
+                val battery = if (item.customText.contains("{BATTERY}", ignoreCase = true)) {
+                    ClockGlassRenderer.readBatteryPercent(context)
+                } else null
+                ClockGlassRenderer.drawCustomTextLayer(
+                    canvas = canvas,
+                    canvasWidth = width,
+                    canvasHeight = resolvedHeight,
+                    density = density,
+                    rawText = item.customText,
+                    config = item,
+                    typeface = FontHelper.getTypeface(context, item.customTextFont),
+                    backgroundBitmap = bgForClock,
+                    batteryPercent = battery
+                )
+            }
+        }
+        if (config.dateLayer == "behind_subject") drawThumbDate()
+        drawThumbTexts("behind_subject")
 
-        if (config.customTextEnabled && config.customText.isNotBlank()) {
-            val thumbCustomTypeface = FontHelper.getTypeface(context, config.customTextFont)
-            val thumbBattery = if (config.customText.contains("{BATTERY}", ignoreCase = true)) {
-                ClockGlassRenderer.readBatteryPercent(context)
-            } else null
-            ClockGlassRenderer.drawCustomTextLayer(
+        val fgPath = data.foregroundImagePath
+        if (config.depthEnabled && fgPath != null && File(fgPath).exists()) {
+            val fg = BitmapFactory.decodeFile(fgPath)
+            if (fg != null) {
+                drawCenterCrop(canvas, fg, width, resolvedHeight, config.photoScale, config.photoOffsetX, config.photoOffsetY)
+                fg.recycle()
+            }
+        }
+        if (config.clockLayer == "in_front" || (config.depthEnabled && config.depthMode != "Standard")) {
+            ClockGlassRenderer.drawClockLayer(
                 canvas = canvas,
                 canvasWidth = width,
                 canvasHeight = resolvedHeight,
                 density = density,
-                rawText = config.customText,
+                timeText = thumbTime,
                 config = config,
-                typeface = thumbCustomTypeface,
+                typeface = thumbTypeface,
                 backgroundBitmap = bgForClock,
-                batteryPercent = thumbBattery
+                pass = if (config.clockLayer == "in_front") ClockDrawPass.ALL else ClockDrawPass.FRONT_ONLY
             )
         }
+
+        ClockGlassRenderer.drawStickersLayer(canvas, width, resolvedHeight, config.stickers, "in_front", ::resolveThumbSticker)
+        thumbStickerCache.values.forEach { if (!it.isRecycled) it.recycle() }
+
+        if (config.dateLayer != "behind_subject") drawThumbDate()
+        drawThumbTexts("in_front")
     }
 
     val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && config.liquidGlassClockEnabled) {
