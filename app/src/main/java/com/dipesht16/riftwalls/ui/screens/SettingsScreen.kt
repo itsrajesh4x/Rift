@@ -551,7 +551,18 @@ fun SettingsScreen(
                                     label = stringResource(R.string.settings_version),
                                     value = BuildConfig.VERSION_NAME
                                 )
-                            }
+                            }                                SettingsDivider()
+                                SettingsInfoRow(
+                                    icon = Icons.Rounded.Info,
+                                    label = "Original Developer",
+                                    value = "Dipesh T16 (@dipesht16)"
+                                )
+                                SettingsDivider()
+                                SettingsInfoRow(
+                                    icon = Icons.Rounded.Favorite,
+                                    label = "Customized & Modified By",
+                                    value = "💗 RAJESH KUSHWAHA 💗"
+                                )
                         }
 
                         item(key = "reset") {
